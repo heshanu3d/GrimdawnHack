@@ -1,0 +1,156 @@
+name: Build Windows release candidate
+
+on:
+  push:
+    tags:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and package x86 + x64
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository and tags
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Artifact 版本 = 最新 tag 的补丁版本 + 1，并追加 -rc。
+      # 例如：最新 tag 为 0.1.0，Artifact 版本为 0.1.1-rc。
+      - name: Calculate release-candidate version
+        id: version
+        shell: pwsh
+        run: |
+          $latestTag = git tag --sort=-version:refname | Select-Object -First 1
+          if (-not $latestTag) {
+            throw "No Git tag found. Create a semantic version tag such as 0.1.0 first."
+          }
+          if ($latestTag -notmatch '^(v?)(\d+)\.(\d+)\.(\d+)$') {
+            throw "Latest tag '$latestTag' is not in 0.1.0 or v0.1.0 format."
+          }
+
+          $prefix = $Matches[1]
+          $major = [int]$Matches[2]
+          $minor = [int]$Matches[3]
+          $patch = [int]$Matches[4] + 1
+          $version = "${prefix}${major}.${minor}.${patch}-rc"
+          $packageName = "GrimdawnHack-${version}"
+
+          "latest_tag=$latestTag" >> $env:GITHUB_OUTPUT
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "package_name=$packageName" >> $env:GITHUB_OUTPUT
+          "Latest tag: $latestTag"
+          "Artifact version: $version"
+
+      - name: Download llvm-mingw
+        shell: pwsh
+        env:
+          LLVM_MINGW_VERSION: "20260616"
+        run: |
+          $archiveName = "llvm-mingw-$env:LLVM_MINGW_VERSION-ucrt-x86_64.zip"
+          $downloadUrl = "https://github.com/mstorsjo/llvm-mingw/releases/download/$env:LLVM_MINGW_VERSION/$archiveName"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archiveName
+          $extractParent = Join-Path $env:RUNNER_TEMP "llvm-mingw-extracted"
+
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $archivePath
+          New-Item -ItemType Directory -Force -Path $extractParent | Out-Null
+          Expand-Archive -Path $archivePath -DestinationPath $extractParent -Force
+
+          $toolchainRoot = Get-ChildItem -Path $extractParent -Directory |
+            Select-Object -First 1
+          if (-not $toolchainRoot) {
+            throw "Unable to locate the extracted llvm-mingw directory."
+          }
+
+          $mingwPath = $toolchainRoot.FullName.Replace('\', '/')
+          "MINGW=$mingwPath" >> $env:GITHUB_ENV
+          "llvm-mingw root: $mingwPath"
+
+      - name: Build all DLL and EXE targets
+        shell: bash
+        run: bash build.sh all
+
+      - name: Verify build products
+        shell: pwsh
+        run: |
+          $expected = @(
+            "gda.imgui.x86.dll",
+            "gda.imgui.x64.dll",
+            "gda.winform.x86.dll",
+            "gda.winform.x64.dll",
+            "gda.wpf.x86.dll",
+            "gda.wpf.x64.dll",
+            "gda.winform.ui.dll",
+            "gda.wpf.ui.dll",
+            "gd_injector-x86.exe",
+            "gd_injector-x64.exe"
+          )
+
+          foreach ($file in $expected) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing build product: $file"
+            }
+          }
+
+          Get-ChildItem -File -Path *.dll, *.exe |
+            Sort-Object Name |
+            Format-Table Name, Length
+
+      - name: Stage one versioned package directory
+        shell: pwsh
+        env:
+          PACKAGE_NAME: ${{ steps.version.outputs.package_name }}
+        run: |
+          $artifactRoot = Join-Path $PWD "artifact"
+          $packageDir = Join-Path $artifactRoot $env:PACKAGE_NAME
+          New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+
+          $binaries = Get-ChildItem -File -Path *.dll, *.exe
+          if (-not $binaries) {
+            throw "No DLL or EXE files were produced."
+          }
+          $binaries | Copy-Item -Destination $packageDir
+
+          $runtimeFiles = @(
+            "coords.ini",
+            "gda.cfg",
+            "launcher.cfg",
+            "launch.py",
+            "run_and_inject.bat",
+            "run_and_inject-x64.bat",
+            "settings.ini"
+          )
+          foreach ($file in $runtimeFiles) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Missing runtime file: $file"
+            }
+            Copy-Item -LiteralPath $file -Destination $packageDir
+          }
+
+          $packagedFiles = Get-ChildItem -File -Path $packageDir
+          $sourceBinaryCount = @($binaries).Count
+          $packageBinaryCount = @($packagedFiles | Where-Object {
+            $_.Extension -in ".dll", ".exe"
+          }).Count
+          if ($packageBinaryCount -ne $sourceBinaryCount) {
+            throw "Not all DLL/EXE files were copied into the package."
+          }
+
+          "Package directory: $packageDir"
+          $packagedFiles | Sort-Object Name | Format-Table Name, Length
+
+      # Upload artifact 会自行压缩；上传 artifact/ 的内容可保留唯一的
+      # GrimdawnHack-<version> 文件夹，同时避免再嵌套一个手工 ZIP。
+      - name: Upload versioned artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.version.outputs.package_name }}
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 9
