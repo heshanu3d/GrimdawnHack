@@ -1,0 +1,6 @@
+*.dll
+*.exe
+**/__pycache__
+.build/
+*.log
+imgui_layout.ini
